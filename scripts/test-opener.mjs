@@ -15,7 +15,7 @@
  * Run: node scripts/test-opener.mjs
  */
 import { createServer } from "node:http";
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,12 +27,13 @@ const WATER = [[100, 0, 2, 6]];
 const FOOD = [[112, 48, 12], [110, 44, 10], [98, 12, 14]];
 let picked = null;
 let mode = "end";
-const takes = { join: 0, observe: 0, locate: 0, pick_nest: [], set_brood: [], count_mark: [], callrate: 0 };
+const takes = { join: 0, observe: 0, locate: 0, pick_nest: [], set_brood: [], count_mark: [], callrate: 0, queue: 0, leave_queue: 0 };
 
 function reset() {
   picked = null;
   takes.join = 0; takes.observe = 0; takes.locate = 0;
   takes.pick_nest = []; takes.set_brood = []; takes.count_mark = []; takes.callrate = 0;
+  takes.queue = 0; takes.leave_queue = 0;
 }
 
 /** The live wire shape (2026-11-10): one encoded cells string, not an array of cells. */
@@ -105,8 +106,15 @@ const server = createServer((request, response) => {
       colonies: [[{ id: "house", displayName: "antwars/mock" }], [{ id: "us", displayName: "omp-dolphin" }]],
       startsAt: Date.now() + 60_000, challenge: { kind: "house", heldFor: "antwars/mock", heldColony: 0 } } });
     if (name === "join_queue") return reply({ queue: { state: "waiting", mode: args?.mode ?? "1v1", joinedAt: Date.now(), expiresAt: Date.now() + 43_200_000 } });
+    if (name === "leave_queue") {
+      takes.leave_queue += 1;
+      if (mode === "leave_refused") return reply({ error: { code: "not_in_queue", message: "no waiting entry" } }, true);
+      return reply({ left: true });
+    }
     if (name === "queue_status") {
-      takes.queue = (takes.queue ?? 0) + 1;
+      takes.queue += 1;
+      if (mode === "queue_wait" || mode === "leave_refused") return reply({ queue: { state: "waiting", mode: "1v1", joinedAt: Date.now(), expiresAt: Date.now() + 43_200_000 } });
+      if (mode === "queue_error") return send({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "mock queue failure" } });
       if (takes.queue === 1) return reply({ queue: { state: "waiting", mode: "1v1", joinedAt: Date.now(), expiresAt: Date.now() + 43_200_000 } });
       return reply({ queue: { state: "matched", mode: "1v1", lobbyId: "lob-2", matchedAt: Date.now() } });
     }
@@ -151,6 +159,9 @@ const server = createServer((request, response) => {
     }
     if (name === "observe") {
       takes.observe += 1;
+      if (mode === "heartbeat_error" && takes.observe === 3) {
+        return reply({ error: { code: "server_error", message: "mock heartbeat failure" } }, true);
+      }
       if (mode === "callrate" && takes.observe === 3) {
         takes.callrate += 1;
         return reply({ error: { code: "call_rate", message: "At most 2 calls per second per agent.", retryAfterMs: 250 } }, true);
@@ -176,13 +187,16 @@ const server = createServer((request, response) => {
 
 const failure = (message) => { console.error(`FAIL ${message}`); process.exit(1); };
 
-async function run(args, logPath, timeoutMs) {
+async function run(args, logPath, timeoutMs, env = {}) {
   rmSync(logPath, { force: true });
+  rmSync(`${logPath}.stop`, { force: true });
   const child = spawn(process.execPath, ["scripts/open-match.mjs", ...args, "--log", logPath,
-    "--state", `${logPath}.json`], { stdio: ["ignore", "inherit", "inherit"] });
-  const timer = setTimeout(() => child.kill(), timeoutMs);
+    "--state", `${logPath}.json`], { stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, ...env } });
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
   const code = await new Promise((resolve) => child.on("exit", resolve));
   clearTimeout(timer);
+  if (timedOut) failure(`timeout: ${args.join(" ")}`);
   const lines = readFileSync(logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   return { code, lines, events: lines.map((line) => line.event), text: readFileSync(logPath, "utf8") };
 }
@@ -245,6 +259,8 @@ const dir = tmpdir();
   }
   if (!events.includes("result")) fail("no result event");
   if (events[events.length - 1] !== "exit") fail("no exit event");
+  const exit = lines.find((line) => line.event === "exit");
+  if (exit?.reason !== "match_over") fail(`exit reason ${exit?.reason}, expected match_over`);
   const state = JSON.parse(readFileSync(`${logPath}.json`, "utf8"));
   if (state.phase !== "playing") fail(`state phase ${state.phase}`);
   if (text.includes("test-token")) fail("token leaked into the log");
@@ -393,6 +409,113 @@ const dir = tmpdir();
   if (markGap < 550) fail(`opening FORAGE retried after ${markGap} ms, expected >= 550`);
   if (!events.includes("result")) fail("opener exited before the result after a call_rate refusal");
   console.log(`ok  scenario 7 (opening call_rate): brood retried after ${gap} ms, FORAGE after ${markGap} ms, ${events.join(" -> ")}`);
+}
+
+// ---------------------------------------------------------------- scenario 8
+// Queue timeout: the opener must leave the waiting entry once before exit 3.
+{
+  reset();
+  mode = "queue_wait";
+  const logPath = join(dir, `opener-test-h-${process.pid}.log`);
+  const { code, lines, events } = await run(["--entry-url", url, "--queue", "1v1", "--token", "test-token"], logPath, 20_000,
+    { ANTWAR_CHALLENGE_WINDOW_MS: "1200" });
+  const fail = (message) => { console.error(`FAIL scenario 8: ${message}\nevents: ${events.join(" -> ")}`); process.exit(1); };
+  if (code !== 3) fail(`exit ${code}, expected 3`);
+  const leave = lines.find((line) => line.event === "leave_queue");
+  if (leave === undefined) fail("no leave_queue event");
+  if (leave.ok !== true || leave.reason !== "queue_timeout") fail(`leave_queue ${JSON.stringify(leave)}`);
+  if (takes.leave_queue !== 1) fail(`leave_queue calls ${takes.leave_queue}, expected 1`);
+  if (!events.includes("queue_timeout")) fail("no queue_timeout event");
+  console.log(`ok  scenario 8 (queue timeout): leave_queue called once, exit 3; ${events.join(" -> ")}`);
+}
+
+// ---------------------------------------------------------------- scenario 9
+// Stop during a queue wait: the stop watcher is installed before acquisition,
+// so a stop file leaves the queue and exits 0 instead of waiting out the window.
+{
+  reset();
+  mode = "queue_wait";
+  const logPath = join(dir, `opener-test-i-${process.pid}.log`);
+  rmSync(logPath, { force: true });
+  rmSync(`${logPath}.stop`, { force: true });
+  const child = spawn(process.execPath, ["scripts/open-match.mjs", "--entry-url", url, "--queue", "1v1",
+    "--token", "test-token", "--log", logPath, "--state", `${logPath}.json`],
+    { env: { ...process.env, ANTWAR_CHALLENGE_WINDOW_MS: "60000" }, stdio: ["ignore", "inherit", "inherit"] });
+  const exited = new Promise((resolve) => child.on("exit", resolve));
+  const fail = (message) => { child.kill("SIGKILL"); console.error(`FAIL scenario 9: ${message}`); process.exit(1); };
+  const started = Date.now();
+  while ((takes.queue ?? 0) < 1 && Date.now() - started < 10_000) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  if ((takes.queue ?? 0) < 1) fail("queue wait did not start");
+  writeFileSync(`${logPath}.stop`, "");
+  const code = await Promise.race([
+    exited,
+    new Promise((resolve) => setTimeout(() => resolve("timeout"), 15_000)),
+  ]);
+  if (code === "timeout") fail("opener did not exit after the stop file");
+  const lines = readFileSync(logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const events = lines.map((line) => line.event);
+  if (code !== 0) fail(`exit ${code}, expected 0`);
+  const leave = lines.find((line) => line.event === "leave_queue");
+  if (leave?.ok !== true || leave.reason !== "stop_file") fail(`leave_queue ${JSON.stringify(leave)}`);
+  if (takes.leave_queue !== 1) fail(`leave_queue calls ${takes.leave_queue}, expected 1`);
+  const exit = lines.find((line) => line.event === "exit");
+  if (exit?.reason !== "stop_file") fail(`exit reason ${exit?.reason}`);
+  console.log(`ok  scenario 9 (stop during queue): leave_queue called once, exit 0; ${events.join(" -> ")}`);
+}
+
+// ---------------------------------------------------------------- scenario 10
+// A leave_queue refusal is already clean: log it, keep the queue-timeout exit 3.
+{
+  reset();
+  mode = "leave_refused";
+  const logPath = join(dir, `opener-test-j-${process.pid}.log`);
+  const { code, lines, events } = await run(["--entry-url", url, "--queue", "1v1", "--token", "test-token"], logPath, 20_000,
+    { ANTWAR_CHALLENGE_WINDOW_MS: "1200" });
+  const fail = (message) => { console.error(`FAIL scenario 10: ${message}\nevents: ${events.join(" -> ")}`); process.exit(1); };
+  if (code !== 3) fail(`exit ${code}, expected 3`);
+  const leave = lines.find((line) => line.event === "leave_queue");
+  if (leave?.ok !== false || leave.code !== "not_in_queue") fail(`leave_queue ${JSON.stringify(leave)}`);
+  if (takes.leave_queue !== 1) fail(`leave_queue calls ${takes.leave_queue}, expected 1`);
+  if (!events.includes("queue_timeout")) fail("no queue_timeout event");
+  if (events.includes("fatal")) fail("leave_queue refusal became a fatal error");
+  console.log(`ok  scenario 10 (leave_queue refusal): logged clean, exit 3; ${events.join(" -> ")}`);
+}
+
+// ---------------------------------------------------------------- scenario 11
+// A fatal queue-status error must still leave the waiting entry before exit 1.
+{
+  reset();
+  mode = "queue_error";
+  const logPath = join(dir, `opener-test-k-${process.pid}.log`);
+  const { code, lines, events } = await run(["--entry-url", url, "--queue", "1v1", "--token", "test-token"], logPath, 20_000,
+    { ANTWAR_CHALLENGE_WINDOW_MS: "60000" });
+  const fail = (message) => { console.error(`FAIL scenario 11: ${message}\nevents: ${events.join(" -> ")}`); process.exit(1); };
+  if (code !== 1) fail(`exit ${code}, expected 1`);
+  const leave = lines.find((line) => line.event === "leave_queue");
+  if (leave?.ok !== true || leave.reason !== "fatal") fail(`leave_queue ${JSON.stringify(leave)}`);
+  if (takes.leave_queue !== 1) fail(`leave_queue calls ${takes.leave_queue}, expected 1`);
+  if (!events.includes("fatal")) fail("no fatal event");
+  console.log(`ok  scenario 11 (fatal queue error): leave_queue before exit 1; ${events.join(" -> ")}`);
+}
+
+// ---------------------------------------------------------------- scenario 12
+// A non-call_rate heartbeat error must exit 1 with a distinct reason; a normal
+// match-over is covered by scenario 1's exit-reason assertion.
+{
+  reset();
+  mode = "heartbeat_error";
+  const logPath = join(dir, `opener-test-l-${process.pid}.log`);
+  const { code, lines, events } = await run(["--mcp-url", url, "--token", "test-token", "--interval", "15"], logPath, 40_000);
+  const fail = (message) => { console.error(`FAIL scenario 12: ${message}\nevents: ${events.join(" -> ")}`); process.exit(1); };
+  if (code !== 1) fail(`exit ${code}, expected 1`);
+  const exit = lines.find((line) => line.event === "exit");
+  if (exit?.reason !== "heartbeat_failure") fail(`exit reason ${exit?.reason}, expected heartbeat_failure`);
+  const refused = lines.find((line) => line.event === "heartbeat" && line.ok === false);
+  if (refused?.code !== "server_error") fail(`heartbeat ${JSON.stringify(refused)}`);
+  if (events.includes("result")) fail("heartbeat failure logged a result");
+  console.log(`ok  scenario 12 (heartbeat failure): exit 1, reason heartbeat_failure; ${events.join(" -> ")}`);
 }
 
 server.close();
