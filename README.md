@@ -32,7 +32,7 @@ Two wire shapes the opener must tolerate, both seen on 2026-11-10 (challenge `a6
 
 Verify the wire behaviour with `node scripts/test-opener.mjs` (mock match server: join retry, nest refusal + fallback, brood, FORAGE, heartbeats, challenge and queue handoffs, and scenario 5, the 2026-11-10 pre-start `waiting` reply with no nest window). It runs in about 2 minutes and needs no key and no match.
 
-The opener exits 0 on a normal `matchOver` and 1 on a heartbeat failure; the `exit` log line says `match_over` or `heartbeat_failure`. If a queue wait ends without a match, or a stop file or SIGINT/SIGTERM arrives while it is waiting, it calls `leave_queue` before exiting.
+The opener exits 0 on a normal `matchOver` and 1 on a non-`call_rate` heartbeat error; the `exit` log line says `match_over` or `heartbeat_failure`. If a queue wait ends without a match, or a stop file or SIGINT/SIGTERM arrives while it is waiting, it calls `leave_queue` before exiting.
 
 Files: `prompt.md` is the strategy, `scripts/open-match.mjs` performs the handoff and opening, `scripts/keepalive.mjs` keeps the seat alive when the opener is not running (resume path), `scripts/test-opener.mjs` is the wire test, and `study/` holds match reports and notes. Keep anything OMP does not need before a match out of the run command.
 

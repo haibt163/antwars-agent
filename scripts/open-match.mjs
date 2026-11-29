@@ -429,7 +429,7 @@ async function beat(match) {
     return { state: "failure", code: observed.errorCode };
   }
   const view = observed.data?.view;
-  if (view === undefined) { logLine({ event: "heartbeat", ok: false, code: "no_view_payload" }); return { state: "failure", code: "no_view_payload" }; }
+  if (view === undefined) { logLine({ event: "heartbeat", ok: false, code: "no_view_payload" }); return { state: "alive" }; }
   const status = observed.data.status ?? null;
   logLine({ event: "heartbeat", ok: true, ...summary(view, status) });
   state.tick = view.tick;
