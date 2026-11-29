@@ -27,8 +27,8 @@
  *
  * Logs JSONL to %USERPROFILE%\.antwars\opener.log; the current state, for the model
  * to resume from, is rewritten to %USERPROFILE%\.antwars\opener-state.json.
- * Exit codes: 0 match over or --once done, 1 refused/fatal, 2 bad usage,
- * 3 challenge ended before a join, 4 opponent unavailable.
+ * Exit codes: 0 match over or --once done, 1 refused/fatal/heartbeat failure,
+ * 2 bad usage, 3 challenge ended before a join, 4 opponent unavailable.
  */
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -39,7 +39,7 @@ import { readCells } from "./cells.mjs";
 
 const PROTOCOL = "2025-06-18";
 const REQUEST_TIMEOUT_MS = 20_000;
-const CHALLENGE_WINDOW_MS = 15 * 60_000;
+const CHALLENGE_WINDOW_MS = Math.max(1000, Number(process.env.ANTWAR_CHALLENGE_WINDOW_MS) || 15 * 60_000);
 
 function arg(name, env, fallback) {
   const at = process.argv.indexOf(`--${name}`);
@@ -189,6 +189,30 @@ function client(url, name) {
 }
 
 const entry = client(entryUrl, "antwars-opener");
+
+let queuePending = false;
+let stopping = null;
+
+/** Leave a waiting ranked queue entry once; a refusal is already clean. */
+async function leaveQueue(reason) {
+  if (!queuePending) return;
+  queuePending = false;
+  try {
+    const left = await entry.call("leave_queue", { key });
+    logLine({ event: "leave_queue", reason, ok: left.ok, code: left.errorCode });
+  } catch (error) {
+    logLine({ event: "leave_queue", reason, ok: false, error: String(error?.message ?? error).slice(0, 160) });
+  }
+}
+
+function requestStop(reason) {
+  if (stopping !== null) return;
+  stopping = reason;
+  if (!queuePending) {
+    logLine({ event: "exit", reason });
+    process.exit(0);
+  }
+}
 
 // ---------------------------------------------------------------- tile choice
 
@@ -389,7 +413,7 @@ async function beat(match) {
   if (observed.errorCode === "session_gone") {
     await match.initialize();
     const rejoined = await joinMatch(match, 15_000);
-    if (!rejoined.ok) { logLine({ event: "rejoin_failed", code: rejoined.errorCode }); return false; }
+    if (!rejoined.ok) { logLine({ event: "rejoin_failed", code: rejoined.errorCode }); return { state: "failure", code: "rejoin_failed" }; }
     observed = await match.call("observe", {});
   }
   // One call_rate refusal is not a dead match: the model's own turns share the
@@ -400,19 +424,19 @@ async function beat(match) {
     observed = await match.call("observe", {});
   }
   if (!observed.ok) {
-    if (observed.errorCode === "match_over") { logLine({ event: "match_over", tick: null }); return false; }
+    if (observed.errorCode === "match_over") { logLine({ event: "match_over", tick: null }); return { state: "match_over" }; }
     logLine({ event: "heartbeat", ok: false, code: observed.errorCode });
-    return false;
+    return { state: "failure", code: observed.errorCode };
   }
   const view = observed.data?.view;
-  if (view === undefined) { logLine({ event: "heartbeat", ok: false, code: "no_view_payload" }); return true; }
+  if (view === undefined) { logLine({ event: "heartbeat", ok: false, code: "no_view_payload" }); return { state: "failure", code: "no_view_payload" }; }
   const status = observed.data.status ?? null;
   logLine({ event: "heartbeat", ok: true, ...summary(view, status) });
   state.tick = view.tick;
   saveState();
   if (observed.data.matchOver === true || view.result !== null) {
     logLine({ event: "result", result: observed.data.result ?? view.result, winner: observed.data.winner ?? null });
-    return false;
+    return { state: "match_over" };
   }
   // Keep the opening's income alive while the model is between turns. One mark
   // lifetime is 180 s, so without this a 3-minute model turn leaves free workers idle.
@@ -424,7 +448,7 @@ async function beat(match) {
       logLine({ event: "forage_relay", ok: marked.ok, code: marked.errorCode, tile: [target.primary.tileX, target.primary.tileY] });
     }
   }
-  return true;
+  return { state: "alive" };
 }
 
 // ---------------------------------------------------------------- entry phase
@@ -468,6 +492,13 @@ async function main() {
     process.exit(listed.ok ? 0 : 1);
   }
 
+  const stopWatch = setInterval(() => {
+    if (existsSync(stopPath)) requestStop("stop_file");
+  }, 1000);
+  stopWatch.unref();
+  process.on("SIGINT", () => requestStop("sigint"));
+  process.on("SIGTERM", () => requestStop("sigterm"));
+
   if (directUrl === "") {
     if (opponent !== "" && requestId === "") {
       const requested = await entry.call("request_challenge", { key, opponent });
@@ -491,36 +522,62 @@ async function main() {
       state.lobbyId = challenge?.lobbyId ?? state.lobbyId;
       logLine({ event: "resume", requestId: state.requestId, lobbyId: state.lobbyId, state: challenge?.state ?? null });
     } else if (queueMode !== "") {
-      const queued = await entry.call("join_queue", { key, mode: queueMode });
-      if (!queued.ok) {
-        logLine({ event: "queue_refused", code: queued.errorCode, message: queued.data?.error?.message ?? null });
-        console.error(`open-match: queue refused: ${queued.errorCode}`);
-        process.exit(1);
-      }
-      logLine({ event: "queue", mode: queueMode, entry: queued.data?.queue ?? null });
-      const deadline = Date.now() + CHALLENGE_WINDOW_MS;
-      let matched = null;
-      while (Date.now() < deadline) {
-        const status = await entry.call("queue_status", { key });
-        const current = status.data?.queue ?? null;
-        if (current?.state === "matched") { matched = current; break; }
-        if (current !== null && (current.state === "expired" || current.state === "none")) {
-          logLine({ event: "queue_end", queue: current });
-          console.error(`open-match: queue ${current.state}`);
-          process.exit(3);
+      queuePending = true;
+      try {
+        const queued = await entry.call("join_queue", { key, mode: queueMode });
+        if (!queued.ok) {
+          queuePending = false;
+          logLine({ event: "queue_refused", code: queued.errorCode, message: queued.data?.error?.message ?? null });
+          console.error(`open-match: queue refused: ${queued.errorCode}`);
+          process.exit(1);
         }
-        await sleep(2000);
+        logLine({ event: "queue", mode: queueMode, entry: queued.data?.queue ?? null });
+        if (stopping !== null) {
+          await leaveQueue(stopping);
+          logLine({ event: "exit", reason: stopping });
+          process.exit(0);
+        }
+        const deadline = Date.now() + CHALLENGE_WINDOW_MS;
+        let matched = null;
+        while (Date.now() < deadline) {
+          if (stopping !== null) {
+            await leaveQueue(stopping);
+            logLine({ event: "exit", reason: stopping });
+            process.exit(0);
+          }
+          const status = await entry.call("queue_status", { key });
+          const current = status.data?.queue ?? null;
+          if (current?.state === "matched") { matched = current; break; }
+          if (current !== null && (current.state === "expired" || current.state === "none")) {
+            queuePending = false;
+            logLine({ event: "queue_end", queue: current });
+            console.error(`open-match: queue ${current.state}`);
+            process.exit(3);
+          }
+          await sleep(2000);
+        }
+        if (matched === null) {
+          const reason = stopping ?? "queue_timeout";
+          await leaveQueue(reason);
+          if (stopping === null) {
+            logLine({ event: "queue_timeout" });
+            console.error("open-match: no match inside the window");
+            process.exit(3);
+          }
+          logLine({ event: "exit", reason });
+          process.exit(0);
+        }
+        queuePending = false;
+        if (stopping !== null) { logLine({ event: "exit", reason: stopping }); process.exit(0); }
+        state.lobbyId = matched.lobbyId;
+        state.requestedAt = new Date(matched.matchedAt ?? Date.now()).toISOString();
+        state.phase = "matched";
+        saveState();
+        logLine({ event: "queue_matched", lobbyId: matched.lobbyId, mode: matched.mode });
+      } catch (error) {
+        await leaveQueue("fatal");
+        throw error;
       }
-      if (matched === null) {
-        logLine({ event: "queue_timeout" });
-        console.error("open-match: no match inside the window");
-        process.exit(3);
-      }
-      state.lobbyId = matched.lobbyId;
-      state.requestedAt = new Date(matched.matchedAt ?? Date.now()).toISOString();
-      state.phase = "matched";
-      saveState();
-      logLine({ event: "queue_matched", lobbyId: matched.lobbyId, mode: matched.mode });
     }
     const at = await locate();
     if (!at.ok) {
@@ -554,15 +611,14 @@ async function main() {
   }
   if (once) process.exit(0);
 
-  const stopWatch = setInterval(() => {
-    if (existsSync(stopPath)) { clearInterval(stopWatch); logLine({ event: "exit", reason: "stop_file" }); process.exit(0); }
-  }, 1000);
-  stopWatch.unref();
-
   for (;;) {
     await sleep(intervalS * 1000);
-    const alive = await beat(match);
-    if (!alive) { logLine({ event: "exit", reason: "match_over_or_failure" }); process.exit(0); }
+    const result = await beat(match);
+    if (result.state !== "alive") {
+      const normal = result.state === "match_over";
+      logLine({ event: "exit", reason: normal ? "match_over" : "heartbeat_failure", code: result.code ?? null });
+      process.exit(normal ? 0 : 1);
+    }
   }
 }
 
