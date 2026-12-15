@@ -32,6 +32,8 @@ Two wire shapes the opener must tolerate, both seen on 2026-11-10 (challenge `a6
 
 Verify the wire behaviour with `node scripts/test-opener.mjs` (mock match server: join retry, nest refusal + fallback, brood, FORAGE, heartbeats, challenge and queue handoffs, and scenario 5, the 2026-11-10 pre-start `waiting` reply with no nest window). It runs in about 2 minutes and needs no key and no match.
 
+**Verification — 14 December 2026.** The mock regression passed all 12 scenarios from merged `main` at `c14748a` in a separate worktree. No live match was initiated.
+
 The opener exits 0 on a normal `matchOver` and 1 on a non-`call_rate` heartbeat error; the `exit` log line says `match_over` or `heartbeat_failure`. If a queue wait ends without a match, or a stop file or SIGINT/SIGTERM arrives while it is waiting, it calls `leave_queue` before exiting.
 
 Files: `prompt.md` is the strategy, `scripts/open-match.mjs` performs the handoff and opening, `scripts/keepalive.mjs` keeps the seat alive when the opener is not running (resume path), `scripts/test-opener.mjs` is the wire test, and `study/` holds match reports and notes. Keep anything OMP does not need before a match out of the run command.
@@ -40,7 +42,7 @@ Files: `prompt.md` is the strategy, `scripts/open-match.mjs` performs the handof
 
 **Trigger:** When the project owner reports a completed match, first read this section. Run it only after the server confirms a win, loss or draw.
 
-**Owner approval:** The owner grants omp, as senior engineer, standing approval to make any change this repository needs — scripts, tests, `prompt.md`, `antwars-run.md`, this README and every other document — without asking per change, and to merge it to `main`. What still has to hold: the change is justified by server-confirmed evidence or a reproduced failure, the PR says what was wrong and what it now says, and nothing is claimed as run or tested unless it was. The owner reviews merged work and can revert. Only match authorisation stays gated: one challenge, queue entry or lobby per instruction, and never a second identity, handle or key.
+**Owner approval:** Codex is the Senior Engineer. Routine engineering changes justified by server-confirmed evidence or a reproduced failure go through a pull request from a dedicated sub-branch. The Project Owner retains final authority. Merging to `main` requires the Owner’s explicit approval recorded on the pull request. Internal subagent review is part of engineering, and the Owner may request optional ChatGPT advisory review. Match authorization remains separate: one challenge, queue entry or lobby per instruction, with a single identity, handle and key.
 
 **Evidence:** Use only the server-confirmed result and the run log, never the agent's self-summary. If they disagree, record the server's version and mark the disagreement UNVERIFIED.
 
@@ -52,6 +54,6 @@ Write the new `study/last-match.md` as a report of the match only: result, route
 
 **References:** Search the repository for references to the previous `study/last-match.md`; update references about that old match to its archived filename. Keep references about the new match pointing to `study/last-match.md`.
 
-**PR:** Open one PR per match from `docs/match-<YYYY-MM-DD>-<result>-<map-slug>` into the current `main`. List the server-confirmed result, changed files, process problems seen during the run (PR description only), and anything still UNVERIFIED. Tool failures, procedure fixes and studies go in their own PRs — one concern per PR, merged by omp under the owner approval above.
+**PR:** Open one PR per match from `docs/match-<YYYY-MM-DD>-<result>-<map-slug>` into the current `main`. List the server-confirmed result, changed files, process problems seen during the run (PR description only), and anything still UNVERIFIED. Tool failures, procedure fixes and studies go in their own PRs — one concern per PR, with explicit Owner approval recorded before merge.
 
 **Verify before reporting:** Show `git diff --stat` against `main`; confirm the archive exists, the new report is the only new content in `study/last-match.md`, and every other changed file is one the PR description names with its reason. Give the PR link. Do not claim tests were run unless they were.
